@@ -1,0 +1,15 @@
+/* TOR2e Loremaster's Toolkit */
+.hex-painter fieldset { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 6px; }
+.hex-painter fieldset button { flex: 1 1 auto; min-width: 60px; }
+.hex-painter button.active { background: var(--color-warm-2, #c9593f); color: #fff; }
+.hex-painter .row { display: flex; gap: 6px; width: 100%; }
+.hex-painter .row label { flex: 1; font-size: .85em; }
+.hex-painter .hint { font-size: .85em; opacity: .8; margin: 0 0 6px; }
+
+/* TV layout for the shared table account */
+body.tk-tv #scene-controls, body.tk-tv #hotbar, body.tk-tv #players, body.tk-tv #scene-navigation,
+body.tk-tv #sidebar-tabs, body.tk-tv #chat-controls .control-buttons, body.tk-tv .tor2e-gamebar-window { display: none !important; }
+body.tk-tv #sidebar { width: min(34vw, 560px) !important; }
+body.tk-tv #chat .chat-message, body.tk-tv #chat-log .message { font-size: 1.25rem; }
+body.tk-tv #chat .chat-message h3, body.tk-tv #chat-log .message h3 { font-size: 1.6rem; }
+body.tk-tv .application.sheet { font-size: 1.1rem; }
