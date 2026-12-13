@@ -2,7 +2,7 @@
   "id": "tor2e-loremaster-toolkit",
   "title": "TOR2e Loremaster's Toolkit",
   "description": "Loremaster automation for The One Ring 2nd edition (tor2e system): roll requests with Foundry, player or physical dice, journeys with marching tests and events, Shadow tests, Councils, Skill Endeavours, treasure hoards, Eye Awareness and combat helpers — all from a Loremaster toolbar.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "authors": [
     {
       "name": "redrevan"
@@ -39,7 +39,7 @@
   "socket": true,
   "url": "https://github.com/illiaantonenko/foundry-tor-loremaster-toolkit",
   "manifest": "https://raw.githubusercontent.com/illiaantonenko/foundry-tor-loremaster-toolkit/main/module.json",
-  "download": "https://raw.githubusercontent.com/illiaantonenko/foundry-tor-loremaster-toolkit/main/releases/tor2e-loremaster-toolkit-v0.1.0.zip",
+  "download": "https://raw.githubusercontent.com/illiaantonenko/foundry-tor-loremaster-toolkit/main/releases/tor2e-loremaster-toolkit-v0.2.0.zip",
   "license": "LICENSE",
   "readme": "README.md",
   "bugs": "https://github.com/illiaantonenko/foundry-tor-loremaster-toolkit/issues",

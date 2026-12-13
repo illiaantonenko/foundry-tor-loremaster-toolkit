@@ -55,22 +55,25 @@ function ringPoint(scene, ring, angleDeg, b = boardOf(scene) ?? DEFAULT_BOARD) {
   const r = ((inner + outer) / 2) * d.sceneWidth, a = angleDeg * Math.PI / 180;
   return { x: d.sceneX + b.cx * d.sceneWidth + r * Math.cos(a), y: d.sceneY + b.cy * d.sceneHeight + r * Math.sin(a) };
 }
-export async function setupFight() {
+/** preset (optional): { title, note, scene: id|name, heroes: [ids] | "all", foes: [[actor name|id, count]], att: bool, clear, activate } */
+export async function setupFight(preset = {}) {
   if (!game.user.isGM) return;
   const scenes = game.scenes.contents;
-  const board = scenes.find(s => boardOf(s)) ?? scenes.find(s => /stance|combat/i.test(s.name));
+  const board = (preset.scene && (game.scenes.get(preset.scene) ?? game.scenes.getName(preset.scene))) ?? scenes.find(s => boardOf(s)) ?? scenes.find(s => /stance|combat/i.test(s.name));
   const foes = game.actors.filter(a => a.type === "adversary").sort((a, b) => a.name.localeCompare(b.name));
-  const f = await DialogV2.prompt({ window: { title: "Set up a fight" }, position: { width: 520 },
-    content: `<div class="form-group"><label>Scene</label><select name="scene">${scenes.map(s => `<option value="${s.id}"${s === board ? " selected" : ""}>${esc(s.name)}</option>`).join("")}</select></div>
+  const want = new Map((preset.foes ?? []).map(([k, n]) => [(game.actors.get(k) ?? game.actors.getName(k))?.id, n]).filter(([id]) => id));
+  const allHeroes = heroesOfCompany().map(a => a.id), preHeroes = preset.heroes === "all" ? allHeroes : preset.heroes;
+  const f = await DialogV2.prompt({ window: { title: preset.title ?? "Set up a fight" }, position: { width: 520 },
+    content: `${preset.note ? `<p style="background:#0001;padding:4px 6px;border-radius:4px">${preset.note}</p>` : ""}<div class="form-group"><label>Scene</label><select name="scene">${scenes.map(s => `<option value="${s.id}"${s === board ? " selected" : ""}>${esc(s.name)}</option>`).join("")}</select></div>
       ${heroPicker(heroesOfCompany(), "Heroes")}
       <fieldset><legend>Adversaries (how many of each)</legend><div style="max-height:220px;overflow:auto">
         ${foes.map(a => `<div class="form-group" style="margin:2px 0"><label>${esc(a.name)} <span style="opacity:.6">(${a.system.isHateMode?.value ? "Hate" : "Resolve"} ${a.system.hate?.value ?? "?"})</span></label>
-          <input type="number" name="foe-${a.id}" value="0" min="0" max="20" style="max-width:60px"></div>`).join("")}</div>
+          <input type="number" name="foe-${a.id}" value="${want.get(a.id) ?? 0}" min="0" max="20" style="max-width:60px"></div>`).join("")}</div>
         <p style="opacity:.7;font-size:.85em">Only adversaries in the world's Actors are listed — drag others in from the Bestiary first.</p></fieldset>
-      <div class="form-group"><label>Who attacks?</label><select name="att"><option value="false">The adversaries attack (heroes defend)</option><option value="true">The heroes attack</option></select></div>
+      <div class="form-group"><label>Who attacks?</label><select name="att"><option value="false">The adversaries attack (heroes defend)</option><option value="true"${preset.att ? " selected" : ""}>The heroes attack</option></select></div>
       <div class="form-group"><label>Clear the scene first (other tokens and its old encounter)</label><input type="checkbox" name="clear" checked></div>
       <div class="form-group"><label>Show the scene to players</label><input type="checkbox" name="activate" checked></div>`,
-    render: (e, d) => wirePicker(d),
+    render: (e, d) => { wirePicker(d); if (preHeroes) { d.element.querySelectorAll("input[name=h]").forEach(c => { c.checked = preHeroes.includes(c.value); }); d.element.dispatchEvent(new Event("change")); } },
     ok: { label: "Set up", callback: (e, b) => { const heroes = picked(b); if (!heroes.length) return noneWarn(); const el = b.form.elements;
       return { scene: el.scene.value, heroes, att: el.att.value === "true", clear: el.clear.checked, activate: el.activate.checked,
         foes: foes.map(a => [a.id, Number(el[`foe-${a.id}`].value) || 0]).filter(([, n]) => n > 0) }; } },
@@ -98,6 +101,8 @@ export async function setupFight() {
   const combat = await Combat.implementation.create({ scene: scene.id, active: true });
   await combat.createEmbeddedDocuments("Combatant", created.map(t => ({ tokenId: t.id, actorId: t.actorId, sceneId: scene.id, hidden: t.hidden })));
   await combat.setFlag("tor2e", "attackers", f.att);
+  // the system puts every hero in Rearward by default; start them in Open (chosen again each round)
+  for (const c of combat.combatants.filter(c => c.actor?.type === "character")) { try { await setStance(c, "Tor2eOpenStance"); } catch (e) { console.warn(MOD, e); } }
   await combat.activate();
   await ChatMessage.create({ speaker: { alias: "Combat" }, whisper: gmIds(), content: `<div class="tk-card"><h3>Fight set up</h3>
     <p>${heroes.map(a => esc(a.name)).join(", ")} vs ${f.foes.map(([id, n]) => `${n}× ${esc(game.actors.get(id).name)}`).join(", ")}.

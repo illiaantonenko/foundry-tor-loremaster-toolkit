@@ -1,14 +1,16 @@
 // Hex map: region/terrain data painted over a journey map, routes and journey automation (Core p.108-116).
 // Geometry is our own (pointy-top hexes, odd rows shifted right) so it fits printed maps whose hexes are not
 // perfectly regular. Everything is stored on the Scene: flags[MOD].hexmap = { grid, hexes: { "c_r": { g, t, n } } }.
-//   g = region: "b" Border, "w" Wild, "d" Dark · t = terrain: "r" road, "o" open, "h" hard, "x" impassable · n = place name
+//   g = region: "b" Border, "w" Wild, "d" Dark · t = terrain: "r" road, "b" bridge (= road), "o" open, "h" hard, "x" impassable · n = place name
 import { MOD, DialogV2, esc, community, currentLog, jflag, journeyHooks } from "./lib.mjs";
 import { journeyStart } from "./journey-tools.mjs";
 
 export const REGION = { b: { label: "Border Land", key: "border", color: 0x2f9e44 }, w: { label: "Wild Land", key: "wild", color: 0xe0b400 },
   d: { label: "Dark Land", key: "dark", color: 0xd9480f } };
-export const TERRAIN = { r: { label: "Road", key: "road" }, o: { label: "Open", key: "open" }, h: { label: "Hard (hills, woods, marsh)", key: "hard" },
+// b = bridge: a road crossing a river — counts as road everywhere (never hard), drawn with a bridge mark
+export const TERRAIN = { r: { label: "Road", key: "road" }, b: { label: "Bridge", key: "road" }, o: { label: "Open", key: "open" }, h: { label: "Hard (hills, woods, marsh)", key: "hard" },
   x: { label: "Impassable", key: "impassable" } };
+const isRoad = h => h?.t === "r" || h?.t === "b";
 const key = (c, r) => `${c}_${r}`;
 Hooks.once("init", () => {
   const reg = (k, def, name, hint) => game.settings.register(MOD, k, { scope: "world", config: true, type: String, default: def, name, hint, filePicker: "image" });
@@ -86,7 +88,7 @@ export async function flush() {
 }
 
 /* ---------- overlay ---------- */
-let layer = null, routePreview = null, gridGfx = null, gridSig = "", drawTimer = null;
+let layer = null, routePreview = null, gridGfx = null, gridSig = "", drawTimer = null, hardPreview = [];
 function scheduleDraw(hexes) { clearTimeout(drawTimer); drawTimer = setTimeout(() => { try { draw(hexes); } catch (e) { console.error(MOD, e); } }, 60); }
 export const overlayState = { shown: false };
 function ensureLayer() {
@@ -118,9 +120,38 @@ export function draw(hexes = null) {
     if (h.g) { gfx.beginFill(REGION[h.g].color, 0.28); gfx.drawPolygon(poly); gfx.endFill(); }
     if (h.t === "h") { const p = centre(c, r, scene, g); gfx.lineStyle(4, 0x5c3d1e, 0.8); gfx.drawPolygon(poly.map((v, i) => (i % 2 ? p.y : p.x) + (v - (i % 2 ? p.y : p.x)) * 0.72)); gfx.lineStyle(0); }
     if (h.t === "x") { gfx.beginFill(0x222222, 0.45); gfx.drawPolygon(poly); gfx.endFill(); }
-    if (h.t === "r") { const p = centre(c, r, scene, g); gfx.beginFill(0x8b5a2b, 0.9); gfx.drawCircle(p.x, p.y, g.w * 0.09); gfx.endFill(); }
   }
-  L.addChild(gfx);
+  // roads: a continuous line between neighbouring road/bridge hexes (a lone road hex gets a dot)
+  const road = new PIXI.Graphics(), bridges = [];
+  for (const [k, h] of Object.entries(hexes)) {
+    if (!isRoad(h)) continue;
+    const [c, r] = unkey(k), p = centre(c, r, scene, g);
+    let linked = false;
+    for (const [nc, nr] of neighbours(c, r)) {
+      const nh = hexes[key(nc, nr)]; if (!isRoad(nh)) continue;
+      if (h.rd && nh.rd) { linked = true; continue; }   // both from a drawn road: the drawn line shows it
+      linked = true;
+      if (key(nc, nr) < k) continue;   // each pair once
+      const q = centre(nc, nr, scene, g);
+      road.lineStyle(g.w * 0.16, 0xf2e6c8, 0.9); road.moveTo(p.x, p.y); road.lineTo(q.x, q.y);   // pale edge
+      road.lineStyle(g.w * 0.09, 0x6b3e17, 1); road.moveTo(p.x, p.y); road.lineTo(q.x, q.y);    // road
+    }
+    if (!linked && !h.rd) { road.lineStyle(2, 0xf2e6c8, 0.9); road.beginFill(0x6b3e17, 1); road.drawCircle(p.x, p.y, g.w * 0.11); road.endFill(); road.lineStyle(0); }
+    if (h.t === "b" && !h.rd) bridges.push(p);
+  }
+  for (const p of bridges) {   // bridge: a stone arch over the road line
+    const R = g.w * 0.2;
+    road.lineStyle(0); road.beginFill(0xf2e6c8, 1); road.drawRoundedRect(p.x - R, p.y - R * 0.55, R * 2, R * 1.1, R * 0.3); road.endFill();
+    road.lineStyle(3, 0x3b2410, 1); road.drawRoundedRect(p.x - R, p.y - R * 0.55, R * 2, R * 1.1, R * 0.3);
+    road.moveTo(p.x - R * 0.7, p.y + R * 0.35); road.bezierCurveTo(p.x - R * 0.4, p.y - R * 0.4, p.x + R * 0.4, p.y - R * 0.4, p.x + R * 0.7, p.y + R * 0.35);
+    road.lineStyle(0);
+  }
+  for (const k of hardPreview) {   // candidates from "Find hard terrain", not yet applied
+    const [c, r] = unkey(k), p = centre(c, r, scene, g), poly = polygon(c, r, scene, g);
+    gfx.lineStyle(5, 0xff8c00, 0.95); gfx.drawPolygon(poly.map((v, i) => (i % 2 ? p.y : p.x) + (v - (i % 2 ? p.y : p.x)) * 0.85)); gfx.lineStyle(0);
+  }
+  L.addChild(gfx); L.addChild(road);
+  L.addChild(drawRoads(g));
   for (const [k, h] of Object.entries(hexes)) if (h.n) {
     const [c, r] = unkey(k), p = centre(c, r, scene, g);
     const t = new PIXI.Text(h.n, { fontSize: 18, fill: 0x000000, stroke: 0xffffff, strokeThickness: 4 });
@@ -142,7 +173,7 @@ function drawRoute(L, scene, g) {
 }
 
 /* ---------- routes ---------- */
-const cost = h => h?.t === "x" ? Infinity : h?.t === "h" ? 2 : h?.t === "r" ? 0.9 : 1;
+const cost = h => h?.t === "x" ? Infinity : h?.t === "h" ? 2 : isRoad(h) ? 0.9 : 1;
 /** cheapest path (list of keys, start first): a hard hex costs an extra day, roads are preferred */
 export function route(from, to, scene = canvas.scene) {
   const hexes = hexData(scene)?.hexes ?? {}, g = gridOf(scene), { cols, rows } = bounds(scene, g);
@@ -188,13 +219,36 @@ async function moveCompany(scene, k) {
 journeyHooks.marched.push(async (log, hexes, left) => {
   const j = jflag(log); if (!j?.path?.length) return "";
   const scene = game.scenes.get(j.sceneId); if (!scene) return "";
-  const step = Math.min(j.path.length - 1, (j.path.length - 1) - left);
+  const step = Math.min(j.path.length - 1, (j.path.length - 1) - left), from = j.step ?? 0;
   await log.setFlag(MOD, "journey", { ...j, left, step });
-  const moved = await moveCompany(scene, j.path[step]);
+  // walk hex by hex (players see the Company travel) and leave a trail behind
+  let moved = false;
+  for (let i = from + 1; i <= step; i++) { moved = await moveCompany(scene, j.path[i]); if (from + 1 < step) await new Promise(r => setTimeout(r, 450)); }
+  if (step <= from) moved = await moveCompany(scene, j.path[step]);
+  try { await updateTrail(scene, log, j.path.slice(0, step + 1)); } catch (e) { console.warn(MOD, "trail", e); }
   if (canvas.scene?.id === scene.id) draw();
   const here = info(...unkey(j.path[step]), scene);
   return `${moved ? "The Company token has moved there" : "Move the Company token there"}${here.region ? ` (${REGION[here.raw.g].label}${here.terrain !== "open" ? `, ${here.terrain}` : ""})` : ""};`;
 });
+/** the travelled part of the route as a dashed line players can see (one Drawing per journey) */
+export async function updateTrail(scene, log, keys) {
+  if (keys.length < 2) return;
+  const pts = keys.map(k => centre(...unkey(k), scene));
+  const x0 = Math.min(...pts.map(p => p.x)), y0 = Math.min(...pts.map(p => p.y));
+  const points = pts.flatMap(p => [Math.round(p.x - x0), Math.round(p.y - y0)]);
+  const data = { x: x0, y: y0, shape: { type: "p", points, width: Math.max(...points.filter((_, i) => !(i % 2))) + 1, height: Math.max(...points.filter((_, i) => i % 2)) + 1 },
+    strokeColor: "#7a1f12", strokeWidth: 10, strokeAlpha: 0.85, fillType: 0, bezierFactor: 0.4, hidden: false, locked: true,
+    flags: { [MOD]: { trail: log.id } } };
+  const old = scene.drawings.find(d => d.getFlag(MOD, "trail") === log.id);
+  if (old) await old.update(data); else await scene.createEmbeddedDocuments("Drawing", [data]);
+}
+/* a new journey clears older trails */
+Hooks.on(`${MOD}.journeyStarted`, async log => {
+  const j = jflag(log), scene = game.scenes.get(j?.sceneId); if (!scene || !game.user.isGM) return;
+  const old = scene.drawings.filter(d => d.getFlag(MOD, "trail") && d.getFlag(MOD, "trail") !== log.id).map(d => d.id);
+  if (old.length) await scene.deleteEmbeddedDocuments("Drawing", old);
+});
+
 /* journey event → region and terrain of the hex the Company stands on */
 journeyHooks.currentHex = () => {
   const log = currentLog(), j = jflag(log);
@@ -287,6 +341,139 @@ export function classify(R, G, B) {
   return "n";
 }
 
+/* ---------- hard terrain candidates from the drawing ---------- */
+// Woods, hills and marshes are dense pen strokes; open land is sparse horizontal hatching. Measure, per hex, how many
+// pixels have a strong left-right brightness change (vertical edges), on the players' map (no hex lines, no colours).
+// Only land hexes with a region qualify; roads, bridges, impassable and named hexes are left alone.
+export async function findHard(scene = canvas.scene, { sensitivity = 5, src = null } = {}) {
+  const g = gridOf(scene); if (!g) throw new Error("Set the hex grid first.");
+  src ||= game.settings.get(MOD, "snapshotImage") || scene.background?.src;
+  const img = await new Promise((res, rej) => { const i = new Image(); i.crossOrigin = "anonymous"; i.onload = () => res(i); i.onerror = rej; i.src = src; });
+  const S = 0.25, cv = document.createElement("canvas"); cv.width = Math.round(img.naturalWidth * S); cv.height = Math.round(img.naturalHeight * S);
+  const ctx = cv.getContext("2d", { willReadFrequently: true }); ctx.drawImage(img, 0, 0, cv.width, cv.height);
+  const px = ctx.getImageData(0, 0, cv.width, cv.height).data, W = cv.width;
+  const lum = (X, Y) => { const i = (Y * W + X) * 4; return 0.3 * px[i] + 0.59 * px[i + 1] + 0.11 * px[i + 2]; };
+  const d = scene.dimensions, kx = cv.width / d.sceneWidth, ky = cv.height / d.sceneHeight;
+  const limit = 0.34 - sensitivity * 0.025;   // sensitivity 5 → 0.215 of the pixels
+  const hexes = hexData(scene)?.hexes ?? {}, out = [];
+  for (const [k, h] of Object.entries(hexes)) {
+    if (!h.g || h.t || h.n) continue;
+    const [c, r] = unkey(k), p = centre(c, r, scene, g);
+    const cx = (p.x - d.sceneX) * kx, cy = (p.y - d.sceneY) * ky, rx = g.w * 0.38 * kx, ry = g.rh * 0.38 * ky;
+    let n = 0, e = 0;
+    for (let Y = Math.round(cy - ry); Y <= cy + ry; Y++) for (let X = Math.round(cx - rx); X <= cx + rx; X++) {
+      if (X < 1 || Y < 0 || X >= W - 1 || Y >= cv.height) continue;
+      n++; if (Math.abs(lum(X + 1, Y) - lum(X - 1, Y)) > 35) e++;
+    }
+    if (n > 50 && e / n >= limit) out.push(k);
+  }
+  return out;
+}
+
+/* ---------- drawn roads: smooth lines over the printed roads; the hexes they cross become road hexes ---------- */
+// stored with the hex data: flags[MOD].hexmap.roads = [{ id, name, pts: [[x, y]…] }], .bridges = [[x, y]…] (scene pixels)
+export const roadDraft = { id: null, name: "", pts: [] };
+let dragIdx = -1;
+export const roadData = (scene = canvas.scene) => { const f = scene?.getFlag(MOD, "hexmap") ?? {}; return { roads: f.roads ?? [], bridges: f.bridges ?? [] }; };
+function nearPoint(pts, p, r) { let best = -1, bd = r * r; pts.forEach(([x, y], i) => { const d = (x - p.x) ** 2 + (y - p.y) ** 2; if (d <= bd) { bd = d; best = i; } }); return best; }
+/** Catmull-Rom curve through the points (smooth, passes through every point) */
+function smooth(gfx, pts) {
+  if (pts.length < 2) return;
+  gfx.moveTo(...pts[0]);
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(pts.length - 1, i + 2)];
+    gfx.bezierCurveTo(p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6, p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6, p2[0], p2[1]);
+  }
+}
+/** points along the curve, every ~step px (for the hexes a road crosses and for bridges) */
+function sample(pts, step) {
+  const out = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const c1 = [p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6], c2 = [p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6];
+    const n = Math.max(2, Math.ceil(Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) / step));
+    for (let k = 0; k <= n; k++) { const t = k / n, u = 1 - t;
+      out.push([u * u * u * p1[0] + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t * t * t * p2[0], u * u * u * p1[1] + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t * t * t * p2[1]]); }
+  }
+  return out;
+}
+function drawRoads(g) {
+  const gfx = new PIXI.Graphics(), { roads, bridges } = roadData();
+  const line = (pts, draft) => {
+    gfx.lineStyle(g.w * 0.13, 0xf2e6c8, draft ? 0.6 : 0.85); smooth(gfx, pts);
+    gfx.lineStyle(g.w * 0.065, draft ? 0x1c7ed6 : 0x6b3e17, 1); smooth(gfx, pts);
+  };
+  for (const r of roads) if (r.id !== roadDraft.id) line(r.pts, false);
+  if (roadDraft.pts.length) {
+    line(roadDraft.pts, true);
+    gfx.lineStyle(2, 0xffffff, 1);
+    for (const [x, y] of roadDraft.pts) { gfx.beginFill(0x1c7ed6, 1); gfx.drawCircle(x, y, g.w * 0.07); gfx.endFill(); }
+  }
+  for (const [x, y] of bridges) {   // stone arch
+    const R = g.w * 0.2;
+    gfx.lineStyle(0); gfx.beginFill(0xf2e6c8, 1); gfx.drawRoundedRect(x - R, y - R * 0.55, R * 2, R * 1.1, R * 0.3); gfx.endFill();
+    gfx.lineStyle(3, 0x3b2410, 1); gfx.drawRoundedRect(x - R, y - R * 0.55, R * 2, R * 1.1, R * 0.3);
+    gfx.moveTo(x - R * 0.7, y + R * 0.35); gfx.bezierCurveTo(x - R * 0.4, y - R * 0.4, x + R * 0.4, y - R * 0.4, x + R * 0.7, y + R * 0.35);
+  }
+  gfx.lineStyle(0);
+  return gfx;
+}
+function roadBox() {
+  const { roads } = roadData();
+  const list = roads.map(r => `<div class="row" style="align-items:center"><span style="flex:2">${esc(r.name || "Road")} <span style="opacity:.6">(${r.pts.length} pts)</span></span>
+    <button type="button" data-road-edit="${r.id}" style="flex:1">Edit</button><button type="button" data-road-del="${r.id}" style="flex:1">Delete</button></div>`).join("");
+  return `<fieldset><legend>Road</legend>
+    <p class="hint">Click points along the printed road (more points on bends); drag a point to move it.</p>
+    <label style="width:100%">Name <input name="roadName" value="${esc(roadDraft.name)}" placeholder="e.g. Great East Road"></label>
+    ${roadDraft.pts.length ? `<div class="row"><button type="button" data-a="road-done">✔ Finish road (${roadDraft.pts.length})</button><button type="button" data-a="road-undo">↶ Undo point</button><button type="button" data-a="road-cancel">✖ Cancel</button></div>` : ""}
+    ${list ? `<div style="margin-top:6px">${list}</div>` : ""}</fieldset>`;
+}
+async function saveRoads(scene, roads, bridges) {
+  await scene.setFlag(MOD, "hexmap", { ...(scene.getFlag(MOD, "hexmap") ?? {}), roads, bridges });
+  await syncRoadHexes(scene);
+}
+/** road/bridge terrain for every hex a drawn road crosses (rd = from a drawn road); hexes no longer crossed lose it */
+export async function syncRoadHexes(scene = canvas.scene) {
+  const g = gridOf(scene), { roads, bridges } = roadData(scene), hx = foundry.utils.deepClone(hexData(scene)?.hexes ?? {});
+  const on = new Set(), br = new Set();
+  for (const r of roads) for (const [x, y] of sample(r.pts, g.w / 5)) { const h = hexAt(x, y, scene, g); on.add(key(h.c, h.r)); }
+  for (const [x, y] of bridges) { const h = hexAt(x, y, scene, g); br.add(key(h.c, h.r)); }
+  for (const [k, h] of Object.entries(hx)) if (h.rd && !on.has(k) && !br.has(k)) { delete h.rd; delete h.t; if (!Object.keys(h).length) delete hx[k]; }
+  for (const k of new Set([...on, ...br])) {
+    const h = hx[k] ?? {};
+    if (h.t === "x") continue;   // an impassable hex stays impassable
+    hx[k] = { ...h, t: br.has(k) ? "b" : "r", rd: 1 };
+  }
+  await saveHexes(scene, hx);
+  return on.size;
+}
+export async function roadFinish(scene = canvas.scene) {
+  if (roadDraft.pts.length < 2) return ui.notifications.warn("A road needs at least two points.");
+  const { roads, bridges } = roadData(scene);
+  const r = { id: roadDraft.id ?? foundry.utils.randomID(), name: roadDraft.name || `Road ${roads.length + 1}`, pts: roadDraft.pts };
+  const next = roads.filter(x => x.id !== r.id).concat([r]);
+  roadDraft.id = null; roadDraft.name = ""; roadDraft.pts = [];
+  await saveRoads(scene, next, bridges); draw(); painter?.render();
+  return r;
+}
+export function roadEdit(id, scene = canvas.scene) {
+  const r = roadData(scene).roads.find(x => x.id === id); if (!r) return;
+  roadDraft.id = r.id; roadDraft.name = r.name; roadDraft.pts = r.pts.map(p => [...p]);
+  if (painter) { painter.brush.mode = "road"; painter.render(); }
+  draw();
+}
+export async function roadDelete(id, scene = canvas.scene) {
+  const { roads, bridges } = roadData(scene), r = roads.find(x => x.id === id);
+  if (!r || !await DialogV2.confirm({ window: { title: "Delete road" }, content: `<p>Delete ${esc(r.name)}?</p>` })) return;
+  await saveRoads(scene, roads.filter(x => x.id !== id), bridges); draw(); painter?.render();
+}
+export async function bridgeToggle(p, scene = canvas.scene) {
+  const { roads, bridges } = roadData(scene), g = gridOf(scene);
+  const i = nearPoint(bridges, p, g.w * 0.3);
+  const next = i >= 0 ? bridges.filter((_, j) => j !== i) : bridges.concat([[Math.round(p.x), Math.round(p.y)]]);
+  await saveRoads(scene, roads, next); draw(); painter?.render();
+}
+
 /* ---------- the painter panel ---------- */
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
 export class HexPainter extends ApplicationV2 {
@@ -299,17 +486,22 @@ export class HexPainter extends ApplicationV2 {
     const div = document.createElement("div");
     div.innerHTML = `
       <p class="hint">Click or drag on the map. Scene: <b>${esc(canvas.scene?.name ?? "—")}</b></p>
-      <fieldset><legend>Mode</legend>${btn("mode", "paint", "🖌 Paint")}${btn("mode", "route", "🧭 Route")}${btn("mode", "name", "🏷 Name")}</fieldset>
+      <fieldset><legend>Mode</legend>${btn("mode", "paint", "🖌 Paint")}${btn("mode", "route", "🧭 Route")}${btn("mode", "name", "🏷 Name")}${btn("mode", "road", "🛣 Road")}${btn("mode", "bridge", "🌉 Bridge")}</fieldset>
       <fieldset><legend>Region</legend>${btn("g", "b", "Border")}${btn("g", "w", "Wild")}${btn("g", "d", "Dark")}${btn("g", "", "clear")}${btn("g", null, "keep")}</fieldset>
-      <fieldset><legend>Terrain</legend>${btn("t", "r", "Road")}${btn("t", "o", "Open")}${btn("t", "h", "Hard")}${btn("t", "x", "Impassable")}${btn("t", null, "keep")}</fieldset>
+      <fieldset><legend>Terrain</legend>${btn("t", "r", "Road")}${btn("t", "b", "Bridge")}${btn("t", "o", "Open")}${btn("t", "h", "Hard")}${btn("t", "x", "Impassable")}${btn("t", null, "keep")}</fieldset>
+      ${b.mode === "route" ? routeBox(this) : ""}${b.mode === "road" ? roadBox() : ""}${b.mode === "bridge" ? `<fieldset><legend>Bridges</legend><p class="hint">Click on a road where it crosses a river to place a bridge; click a bridge to remove it. ${(roadData().bridges ?? []).length} bridges.</p></fieldset>` : ""}
       <fieldset><legend>Grid (scene pixels)</legend>
         <div class="row"><label>Hex width <input name="w" type="number" step="0.01" value="${g.w}"></label><label>Row step <input name="rh" type="number" step="0.01" value="${g.rh}"></label></div>
         <div class="row"><label>Offset X <input name="ox" type="number" step="0.1" value="${g.ox}"></label><label>Offset Y <input name="oy" type="number" step="0.1" value="${g.oy}"></label></div>
         <button type="button" data-a="grid">Save grid</button></fieldset>
       <fieldset><legend>Tools</legend>
         <button type="button" data-a="detect">🎨 Detect regions from map colours</button>
+        <div class="row" style="align-items:center"><button type="button" data-a="hard-find" style="flex:2">⛰ Find hard terrain</button>
+          <label style="flex:1">sensitivity <input name="hardSens" type="number" min="1" max="9" step="1" value="${this.hardSens ?? 5}"></label></div>
+        ${hardPreview.length ? `<div class="row"><button type="button" data-a="hard-apply">✔ Mark ${hardPreview.length} as Hard</button><button type="button" data-a="hard-cancel">✖ Discard</button></div>
+          <p class="hint">Orange = candidates (dense drawing: woods, hills, marsh). Rivers and labels can show up too — check after applying and fix with Open.</p>` : ""}
         <button type="button" data-a="clear">🗑 Clear all hex data</button></fieldset>
-      <p class="hint">${Object.keys(hexData()?.hexes ?? {}).length} hexes painted. Route mode: click the destination — the path starts at the Company token.</p>`;
+      <p class="hint">${Object.keys(hexData()?.hexes ?? {}).length} hexes painted. Route mode: click points along the way (e.g. along a road) — the path starts at the Company token; nothing starts until you press Start journey.</p>`;
     return div;
   }
   _replaceHTML(result, content) { content.replaceChildren(result); }
@@ -318,11 +510,32 @@ export class HexPainter extends ApplicationV2 {
     el.querySelectorAll("[data-f]").forEach(b => b.addEventListener("click", () => {
       const v = b.dataset.v === "null" ? null : b.dataset.v; this.brush[b.dataset.f] = v; this.render();
     }));
+    el.querySelector("[data-a=route-go]")?.addEventListener("click", () => routeConfirm());
+    el.querySelector("[data-a=road-done]")?.addEventListener("click", () => roadFinish());
+    el.querySelector("[data-a=road-undo]")?.addEventListener("click", () => { roadDraft.pts.pop(); draw(); this.render(); });
+    el.querySelector("[data-a=road-cancel]")?.addEventListener("click", () => { roadDraft.pts = []; roadDraft.id = null; draw(); this.render(); });
+    el.querySelector("[name=roadName]")?.addEventListener("change", e => { roadDraft.name = e.target.value; });
+    el.querySelectorAll("[data-road-edit]").forEach(b => b.addEventListener("click", () => roadEdit(b.dataset.roadEdit)));
+    el.querySelectorAll("[data-road-del]").forEach(b => b.addEventListener("click", () => roadDelete(b.dataset.roadDel)));
+    el.querySelector("[data-a=route-undo]")?.addEventListener("click", () => { draft.points.pop(); routeRecompute(); });
+    el.querySelector("[data-a=route-clear]")?.addEventListener("click", () => routeClear());
     el.querySelector("[data-a=grid]").addEventListener("click", async () => {
       const v = n => Number(el.querySelector(`[name=${n}]`).value);
       await canvas.scene.update({ [`flags.${MOD}.hexmap.grid`]: { w: v("w"), rh: v("rh"), ox: v("ox"), oy: v("oy") } });
       overlayState.shown = true; draw(); this.render();
     });
+    el.querySelector("[data-a=hard-find]").addEventListener("click", async () => {
+      this.hardSens = Number(el.querySelector("[name=hardSens]").value) || 5;
+      try { hardPreview = await findHard(canvas.scene, { sensitivity: this.hardSens }); overlayState.shown = true; draw(); this.render();
+        ui.notifications.info(`${hardPreview.length} candidate hexes for hard terrain.`); }
+      catch (e) { ui.notifications.error(e.message); }
+    });
+    el.querySelector("[data-a=hard-apply]")?.addEventListener("click", async () => {
+      const hx = foundry.utils.deepClone(hexData(canvas.scene).hexes);
+      for (const k of hardPreview) hx[k] = { ...(hx[k] ?? {}), t: "h" };
+      await saveHexes(canvas.scene, hx); hardPreview = []; draw(); this.render();
+    });
+    el.querySelector("[data-a=hard-cancel]")?.addEventListener("click", () => { hardPreview = []; draw(); this.render(); });
     el.querySelector("[data-a=detect]").addEventListener("click", async () => {
       try { const n = await detectRegions(); ui.notifications.info(`Regions found: Border ${n.b}, Wild ${n.w}, Dark ${n.d}. Check them and paint over mistakes.`); draw(); this.render(); }
       catch (e) { ui.notifications.error(e.message); }
@@ -332,7 +545,7 @@ export class HexPainter extends ApplicationV2 {
       await saveHexes(canvas.scene, {}); draw(); this.render();
     });
   }
-  async _onClose(o) { await flush(); stopPainting(); routePreview = null; draw(); return super._onClose?.(o); }
+  async _onClose(o) { await flush(); stopPainting(); routeClear(false); return super._onClose?.(o); }
 }
 
 /* canvas input while the painter is open (DOM listener: independent of the active layer) */
@@ -342,7 +555,14 @@ async function onDown(ev) {
   if (ev.button !== 0 || !painter?.rendered || !gridOf()) return;
   const p = canvasPoint(ev), h = hexAt(p.x, p.y); if (!h) return;
   const b = painter.brush;
-  if (b.mode === "route") { ev.stopPropagation(); return planRoute(h); }
+  if (b.mode === "route") { ev.stopPropagation(); return routeAdd(h); }
+  if (b.mode === "road") {
+    ev.stopPropagation();
+    const near = nearPoint(roadDraft.pts, p, 14 / canvas.stage.scale.x);
+    if (near >= 0) { dragIdx = near; return; }
+    roadDraft.pts.push([Math.round(p.x), Math.round(p.y)]); draw(); painter.render(); return;
+  }
+  if (b.mode === "bridge") { ev.stopPropagation(); return bridgeToggle(p); }
   if (b.mode === "name") {
     ev.stopPropagation();
     const cur = info(h.c, h.r).name;
@@ -353,10 +573,11 @@ async function onDown(ev) {
   ev.stopPropagation(); down = true; paint(h);
 }
 function onMove(ev) {
+  if (dragIdx >= 0 && painter?.rendered) { const p = canvasPoint(ev); roadDraft.pts[dragIdx] = [Math.round(p.x), Math.round(p.y)]; scheduleDraw(); return; }
   if (!down || !painter?.rendered) return;
   const p = canvasPoint(ev), h = hexAt(p.x, p.y); if (h) paint(h);
 }
-function onUp() { down = false; lastKey = null; }
+function onUp() { down = false; lastKey = null; if (dragIdx >= 0) { dragIdx = -1; draw(); } }
 function paint(h) {
   const k = key(h.c, h.r); if (k === lastKey) return; lastKey = k;
   const b = painter.brush, patch = {};
@@ -387,19 +608,61 @@ export function openPainter() {
   return painter;
 }
 
-/** route from the Company token to hex h → preview → Journey start with the counted hexes */
-export async function planRoute(h, scene = canvas.scene) {
-  const t = companyToken(scene);
-  if (!t) return ui.notifications.warn("Put the Company token on this map first — the route starts there.");
-  const from = hexAt(t.x + (t.width * scene.grid.size) / 2, t.y + (t.height * scene.grid.size) / 2, scene);
-  const path = route(from, h, scene);
-  if (!path) return ui.notifications.warn("No way through (impassable hexes).");
-  routePreview = path; draw();
-  const st = routeStats(path, scene), fromName = info(from.c, from.r, scene).name, toName = info(h.c, h.r, scene).name;
-  if (currentLog()) { ui.notifications.warn("A journey is already in progress — end it first."); routePreview = null; draw(); return null; }
-  const log = await journeyStart({ from: fromName || undefined, to: toName || "", hexes: st.hexes, hard: st.hard, path, sceneId: scene.id });
-  routePreview = null; draw();
+/* ---------- planning a route: waypoints → preview → confirm ---------- */
+export const draft = { points: [], path: null, scene: null };
+function routeBox() {
+  if (!draft.points.length) return `<fieldset><legend>Route</legend><p class="hint">Click the first point on the map.</p></fieldset>`;
+  if (!draft.path) return `<fieldset><legend>Route</legend><p class="hint">No way through (impassable hexes).</p>
+    <button type="button" data-a="route-undo">↶ Undo point</button><button type="button" data-a="route-clear">✖ Clear</button></fieldset>`;
+  const st = routeStats(draft.path, draft.scene), [c, r] = unkey(draft.path.at(-1));
+  return `<fieldset><legend>Route</legend><p style="margin:0 0 4px"><b>${st.hexes}</b> hexes, <b>${st.hard}</b> hard → about <b>${st.hexes + st.hard}</b> days
+      ${info(c, r, draft.scene).name ? ` to <b>${esc(info(c, r, draft.scene).name)}</b>` : ""} · ${draft.points.length} point${draft.points.length > 1 ? "s" : ""}</p>
+    <button type="button" data-a="route-go">✔ Start journey</button><button type="button" data-a="route-undo">↶ Undo point</button><button type="button" data-a="route-clear">✖ Clear</button></fieldset>`;
+}
+function routeStart(scene) {
+  const t = companyToken(scene); if (!t) return null;
+  return hexAt(t.x + (t.width * scene.grid.size) / 2, t.y + (t.height * scene.grid.size) / 2, scene);
+}
+/** add a waypoint; the path goes Company token → point 1 → point 2 … (cheapest path between each pair) */
+export function routeAdd(h, scene = canvas.scene) {
+  if (!companyToken(scene)) { ui.notifications.warn("Put the Company token on this map first — the route starts there."); return null; }
+  if (draft.scene && draft.scene !== scene) routeClear(false);
+  draft.scene = scene; draft.points.push({ c: h.c, r: h.r });
+  return routeRecompute();
+}
+export function routeRecompute() {
+  const scene = draft.scene ?? canvas.scene;
+  let path = null;
+  if (draft.points.length) {
+    let from = routeStart(scene); path = [`${from.c}_${from.r}`];
+    for (const p of draft.points) {
+      const leg = route(from, p, scene);
+      if (!leg) { path = null; break; }
+      path.push(...leg.slice(1)); from = p;
+    }
+  }
+  draft.path = path; routePreview = path; draw(); painter?.render();
+  return path;
+}
+export function routeClear(rerender = true) {
+  draft.points = []; draft.path = null; draft.scene = null; routePreview = null; draw();
+  if (rerender) painter?.render();
+}
+/** start the journey on the drafted route (Journey start dialog prefilled, read-only counts) */
+export async function routeConfirm() {
+  const scene = draft.scene, path = draft.path;
+  if (!path || path.length < 2) return ui.notifications.warn("Plan a route first.");
+  if (currentLog()) return ui.notifications.warn("A journey is already in progress — end it first.");
+  const st = routeStats(path, scene), [fc, fr] = unkey(path[0]), [tc, tr] = unkey(path.at(-1));
+  const log = await journeyStart({ from: info(fc, fr, scene).name || undefined, to: info(tc, tr, scene).name || "", hexes: st.hexes, hard: st.hard, path, sceneId: scene.id });
+  if (log) routeClear();
   return log;
+}
+/** shortcut (API/tests): one destination, then the confirmation dialog */
+export async function planRoute(h, scene = canvas.scene) {
+  routeClear(false);
+  if (!routeAdd(h, scene)) return null;
+  return routeConfirm();
 }
 
 /* keep the overlay in sync */

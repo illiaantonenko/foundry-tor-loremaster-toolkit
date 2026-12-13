@@ -23,6 +23,7 @@ Hooks.once("init", () => {
   reg("combatChecks", Boolean, true, "Combat rules helper",
     "In the roll dialog: double shield Parry in opening volleys, block ranged weapons in close combat unless Rearward, warn on a second attack per round, spend Hate/Resolve for +1d.");
   reg("showDice", Boolean, true, "Show dice faces on roll cards", "Open the dice part of every tor2e roll card in chat, so the Feat die and Success dice are visible without a click.");
+  reg("cardWindows", Boolean, true, "Councils and endeavours in a tracker window", "Open Council and Skill endeavour cards in a small window that stays in view while new rolls fill the chat.");
   reg("journeyImage", String, "", "Journey Log picture", "Image for the 'Journey path' box of new Journey Logs (e.g. your region map). Empty = the system default.", { filePicker: "image" });
   game.settings.register(MOD, "year", { scope: "world", config: false, type: String, default: "2965" });
   game.settings.register(MOD, "season", { scope: "world", config: false, type: Number, default: 2 });
@@ -153,10 +154,10 @@ export function groupCard(st) {
       <button type="button" data-th="g-ask-all">📨 Ask all players</button><button type="button" data-th="g-roll-all">🎲 ${S("tableDice") ? "Enter all table dice" : "Roll all here"}</button></div>` : "";
   if (st.purpose === "council" || st.purpose === "endeavour") return extendedCard(st, rows, all);
   const title = st.purpose === "shadow" ? `Shadow test — ${esc(st.shadow.source)} (${st.shadow.points} Shadow)`
-    : st.purpose === "march" ? `Marching test — ${esc(st.march.name)}` : st.purpose === "arrival" ? `Arrival — ${esc(st.arrival?.name ?? "journey")}` : `${label} roll`;
+    : st.purpose === "march" ? `Marching test — ${esc(st.march.name)}` : st.purpose === "arrival" ? `Arrival — ${esc(st.arrival?.name ?? "journey")}` : st.title ? esc(st.title) : `${label} roll`;
   const sub = st.purpose === "shadow" ? " · each success removes 1 Shadow, +1 per icon"
     : st.purpose === "arrival" ? " · each success removes 1 Fatigue, +1 per icon (a mount's Vigour first, Core p.111)" : "";
-  return `<div class="th-card"><h3>${title}</h3><p style="opacity:.8">${label}${diceTxt(st.bonus)}${sub}</p>
+  return `<div class="th-card"><h3>${title}</h3><p style="opacity:.8">${label}${diceTxt(st.bonus)}${sub}</p>${st.note ? `<p style="font-size:.9em">${st.note}</p>` : ""}
     <table style="width:100%">${rows}</table>${all}${st.summary ?? ""}</div>`;
 }
 
@@ -186,20 +187,24 @@ export const heroesOfCompany = () => members().length ? members() : game.actors.
 export const ROLL_OPTS = () => [["stature:valour", "VALOUR"], ["stature:wisdom", "WISDOM"], ...SKILLS.map(k => [`skill:${k}`, refLabel(`skill:${k}`)])];
 export const optionsHtml = (opts, sel) => opts.map(([v, l]) => `<option value="${v}"${v === sel ? " selected" : ""}>${esc(l)}</option>`).join("");
 
-export async function requestRolls() {
+/** preset (optional): { ref, bonus, heroes:[ids], share, title, note, tag, skipDialog } — tag is passed to the rowResolved hook */
+export async function requestRolls(preset = {}) {
   if (!game.user.isGM) return ui.notifications.warn("GM only.");
   const heroes = heroesOfCompany();
-  const f = await DialogV2.prompt({ window: { title: "Ask for a roll" },
-    content: `<div class="form-group"><label>Roll</label><select name="ref">${optionsHtml(ROLL_OPTS())}</select></div>
-      <div class="form-group"><label>Bonus / penalty dice</label><input type="number" name="bonus" value="0" min="-3" max="3"></div>
+  const make = f => createGroup({ kind: "group", purpose: "check", ref: f.ref, bonus: f.bonus, share: f.share, title: preset.title ?? null, note: preset.note ?? null,
+    tag: preset.tag ?? null, rows: f.heroes.map(heroId => ({ heroId, res: null })) });
+  if (preset.skipDialog && preset.ref && preset.heroes?.length) return make({ ref: preset.ref, bonus: preset.bonus ?? 0, share: !!preset.share, heroes: preset.heroes });
+  const f = await DialogV2.prompt({ window: { title: preset.title ?? "Ask for a roll" },
+    content: `${preset.note ? `<p style="opacity:.8">${preset.note}</p>` : ""}<div class="form-group"><label>Roll</label><select name="ref">${optionsHtml(ROLL_OPTS(), preset.ref)}</select></div>
+      <div class="form-group"><label>Bonus / penalty dice</label><input type="number" name="bonus" value="${preset.bonus ?? 0}" min="-3" max="3"></div>
       ${heroPicker(heroes, "Who rolls")}
       <div class="form-group"><label>Show the summary to players</label><input type="checkbox" name="share"></div>`,
-    render: (e, d) => wirePicker(d),
+    render: (e, d) => { wirePicker(d); if (preset.heroes) { d.element.querySelectorAll("input[name=h]").forEach(c => { c.checked = preset.heroes.includes(c.value); }); d.element.dispatchEvent(new Event("change")); } },
     ok: { label: "Create", callback: (e, b) => { const heroes = picked(b); if (!heroes.length) return noneWarn();
       return { ref: b.form.elements.ref.value, bonus: Number(b.form.elements.bonus.value) || 0, heroes, share: b.form.elements.share.checked }; } },
     rejectClose: false });
   if (!f?.heroes?.length) return;
-  return createGroup({ kind: "group", purpose: "check", ref: f.ref, bonus: f.bonus, share: f.share, rows: f.heroes.map(heroId => ({ heroId, res: null })) });
+  return make(f);
 }
 
 /* ===================== Shadow ===================== */
@@ -284,20 +289,21 @@ export const xTally = st => {
 };
 export const xInfo = st => st.council ?? st.endeavour;
 
-export async function council() {
+/** preset (optional): { audience, goal, res: 3|6|9, att: reluctant|open|friendly, intro: 'skill:courtesy', ib, note, share } */
+export async function council(preset = {}) {
   if (!game.user.isGM) return ui.notifications.warn("GM only.");
   const heroes = heroesOfCompany();
   const f = await DialogV2.prompt({ window: { title: "Council" },
-    content: `<div class="form-group"><label>Audience</label><input name="audience" placeholder="e.g. the Reeve of Archet"></div>
-      <div class="form-group"><label>What the Company asks for</label><input name="goal" placeholder="e.g. two archers and the forest paths"></div>
+    content: `${preset.note ? `<p style="background:#0001;padding:4px 6px;border-radius:4px">${preset.note}</p>` : ""}<div class="form-group"><label>Audience</label><input name="audience" value="${esc(preset.audience ?? "")}" placeholder="e.g. the Reeve of Archet"></div>
+      <div class="form-group"><label>What the Company asks for</label><input name="goal" value="${esc(preset.goal ?? "")}" placeholder="e.g. two archers and the forest paths"></div>
       <div class="form-group"><label>Request (Resistance)</label><select name="res">
-        <option value="3">Reasonable — 3</option><option value="6" selected>Bold — 6</option><option value="9">Outrageous — 9</option></select></div>
-      <div class="form-group"><label>Audience attitude (every roll)</label><select name="att">${Object.entries(ATTITUDE).map(([k, v]) => `<option value="${k}"${k === "open" ? " selected" : ""}>${v.label}</option>`).join("")}</select></div>
+        ${[[3, "Reasonable"], [6, "Bold"], [9, "Outrageous"]].map(([v, l]) => `<option value="${v}"${v === (preset.res ?? 6) ? " selected" : ""}>${l} — ${v}</option>`).join("")}</select></div>
+      <div class="form-group"><label>Audience attitude (every roll)</label><select name="att">${Object.entries(ATTITUDE).map(([k, v]) => `<option value="${k}"${k === (preset.att ?? "open") ? " selected" : ""}>${v.label}</option>`).join("")}</select></div>
       <div class="form-group"><label>Spokesperson</label><select name="spk">${heroes.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}</select></div>
       <div class="form-group"><label>Introduction with</label><select name="intro">
-        <option value="skill:awe">AWE — impress, reveal much about yourselves</option><option value="skill:courtesy" selected>COURTESY — polite request</option>
-        <option value="skill:riddle">RIDDLE — learn much, reveal little</option></select></div>
-      <div class="form-group"><label>Extra dice for the introduction</label><input type="number" name="ib" value="0" min="-3" max="3"></div>
+        ${[["skill:awe", "AWE — impress, reveal much about yourselves"], ["skill:courtesy", "COURTESY — polite request"], ["skill:riddle", "RIDDLE — learn much, reveal little"]]
+          .map(([v, l]) => `<option value="${v}"${v === (preset.intro ?? "skill:courtesy") ? " selected" : ""}>${l}</option>`).join("")}</select></div>
+      <div class="form-group"><label>Extra dice for the introduction</label><input type="number" name="ib" value="${preset.ib ?? 0}" min="-3" max="3"></div>
       <div class="form-group"><label>Show progress to players</label><input type="checkbox" name="share" checked></div>
       <p style="opacity:.75;font-size:.9em">Introduction: failure → 3 attempts; success → 4 + 1 per icon. Then the heroes speak and roll (Enhearten, Insight, Persuade, Riddle, Song…); good arguments may earn +1d or +2d.</p>`,
     ok: { label: "Start the council", callback: (e, b) => { const el = b.form.elements;
@@ -394,7 +400,8 @@ export function extendedCard(st, rows, allButtons) {
   const left = x.limit ? x.limit - t.used : 1;
   const actions = x.outcome ? `<hr><p>${x.outcome}</p>` : (council && x.stage === "intro") ? `<p style="opacity:.8">First the spokesperson introduces the Company.</p>`
     : `<div style="display:flex;gap:4px;margin-top:4px">${left > 0 ? `<button type="button" data-th="x-add">➕ Add rolls</button>` : ""}<button type="button" data-th="x-stop">⏹ End here</button></div>`;
-  return `<div class="th-card">${head}${bar}<table style="width:100%">${rows}</table>${x.outcome ? "" : allButtons}${actions}</div>`;
+  return `<div class="th-card">${head}${bar}<table style="width:100%">${rows}</table>${x.outcome ? "" : allButtons}${actions}
+    <div class="th-row-buttons" style="text-align:right;margin-top:4px"><button type="button" data-th="x-window" title="Open in a window that stays in view" style="width:auto;padding:0 6px">⧉ window</button></div></div>`;
 }
 
 /* ===================== Arrival (Core p.111) ===================== */
@@ -614,7 +621,8 @@ export function eventCard(s, resultHtml = "") {
   const buttons = s.resolved ? "" : s.pending ? `<p><i>⏳ Waiting for the player's roll…</i></p>` : `<div class="th-buttons" style="display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:6px">
       <button type="button" data-th="gm-roll">🎲 Roll here</button><button type="button" data-th="ask">📨 Ask the player</button>
       <button type="button" data-th="physical">✋ Physical dice</button><button type="button" data-th="manual">⚖ Decide</button></div>`;
-  return `<div class="th-card"><h3>${ev.name}</h3>
+  const banner = { 0: ["☠", "#4a0d0d"], 1: ["🌑", "#2b1d3a"], 2: ["⚠", "#5a3a12"], 3: ["🪨", "#5a4a2a"], 4: ["🧭", "#2f5d3a"], 5: ["🤝", "#2f4d6a"], 6: ["🌅", "#7a5a12"] }[s.idx] ?? ["✦", "#444"];
+  return `<div class="th-card"><div class="tk-ev-banner" style="background:linear-gradient(90deg, ${banner[1]}, ${banner[1]}cc 70%, transparent);color:#f2e6c8;padding:6px 10px;margin:-2px -2px 6px;border-radius:4px;font-family:Amiri,serif;font-size:1.5em">${banner[0]} ${ev.name}</div>
     <p><b>${s.role}</b> (d6 = ${s.tv}) → <b>${esc(hero?.name ?? "nobody in this role!")}</b> rolls <b>${refLabel(s.ref).toUpperCase()}</b>
        ${s.rank}d vs <b>TN ${s.tn}</b>${dice}</p>
     <p>${ev.fail ? `If it fails: ${ev.fail}` : `If it succeeds: ${ev.ok}`}. Fatigue ${ev.fat}${ev.name === "Chance-meeting" ? " (none on success)" : ""}.</p>
@@ -689,7 +697,9 @@ export async function _resolveRow(msg, i, res) {
   }
   if (st.purpose === "council" || st.purpose === "endeavour") {
     await advanceExtended(st, i);
-    return msg.update({ content: groupCard(st), [`flags.${MOD}`]: st });
+    await msg.update({ content: groupCard(st), [`flags.${MOD}`]: st });
+    Hooks.callAll(`${MOD}.rowResolved`, game.messages.get(msg.id), st, i);
+    return;
   }
   const done = st.rows.every(r => r.res);
   if (done) {
@@ -703,6 +713,7 @@ export async function _resolveRow(msg, i, res) {
     }
   }
   await msg.update({ content: groupCard(st), [`flags.${MOD}`]: st });
+  Hooks.callAll(`${MOD}.rowResolved`, game.messages.get(msg.id), st, i);
 }
 
 export async function askPlayer(msg, i) {
@@ -935,6 +946,8 @@ Hooks.on("createChatMessage", async message => {
       await ChatMessage.create({ speaker: { alias: "Rest" }, content: `<p>${esc(actor.name)} sleeps in safety: Fatigue ${fat} → <b>${fat - 1}</b></p>` });
     }
   }
+  // Game Control's "Remove the helm" manoeuvre only posts a card: take the helm off for real (its Load no longer counts)
+  try { await removeHelmFromCard(message); } catch (e) { console.error(`${MOD} | remove helm`, e); }
   // combat: apply damage/effects of attack and protection cards automatically
   try { await autoApply(message); } catch (e) { console.error(`${MOD} | auto apply`, e); }
   // Eye Awareness: an Eye on a hero's roll outside combat (Core p.170)
@@ -952,6 +965,10 @@ Hooks.on("createChatMessage", async message => {
 Hooks.on("renderChatMessageHTML", (message, html) => {
   // show the dice faces (Feat die!) of tor2e roll cards without clicking them open
   if (S("showDice")) html.querySelectorAll(".dice-tooltip").forEach(t => { if (t.querySelector(".tor2e-dice-tooltip")) { t.classList.add("expanded"); t.style.display = "block"; } });
+  wireCard(message, html);
+});
+/** buttons of our cards — used by the chat log and by the tracker window (CardWindow) */
+export function wireCard(message, html) {
   const s = message.flags?.[MOD];
   if (!s) return;
   if (!game.user.isGM) html.querySelectorAll(".th-row-buttons, button[data-th^='g-'], button[data-th^='x-'], button[data-th^='h-']").forEach(b => b.remove());
@@ -978,6 +995,7 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
         const st = s;
         if (action === "g-ask-all") { for (const [i, r] of st.rows.entries()) if (!r.res && !r.pending) await askPlayer(game.messages.get(message.id), i); return; }
         if (action === "g-roll-all") { for (const [i, r] of game.messages.get(message.id).flags[MOD].rows.entries()) if (!r.res && !r.pending) { const a = game.actors.get(r.heroId); const res = await rollStat(a, rowRef(st, r), rowBonus(st, r)); if (res) await resolveRow(game.messages.get(message.id), i, res); } return; }
+        if (action === "x-window") return openCardWindow(message.id);
         if (action === "x-add") return addExtendedRolls(game.messages.get(message.id));
         if (action === "x-stop") return withLock(message.id, async () => { const m = game.messages.get(message.id), s2 = foundry.utils.deepClone(m.flags[MOD]); finishExtended(s2, true); await m.update({ content: groupCard(s2), [`flags.${MOD}`]: s2 }); });
         const r = game.messages.get(message.id).flags[MOD].rows[row]; if (!r || r.res) return;
@@ -1001,5 +1019,50 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
       }
     } catch (err) { console.error(`${MOD} |`, err); ui.notifications.error(`Loremaster's Toolkit: ${err.message}`); }
   }));
+}
+
+
+
+/* ---------- tracker window: a card that stays in view while the chat scrolls (Councils, Skill endeavours) ---------- */
+const { ApplicationV2: AppV2 } = foundry.applications.api;
+export class CardWindow extends AppV2 {
+  static DEFAULT_OPTIONS = { classes: ["tor2e-toolkit", "card-window"], window: { resizable: true, icon: "fa-solid fa-scroll" },
+    position: { width: 380, top: 90, left: 120 } };
+  constructor(messageId, options = {}) { super({ id: `tk-card-${messageId}`, ...options }); this.messageId = messageId; }
+  get title() { const m = game.messages.get(this.messageId); return m?.speaker?.alias ?? "Card"; }
+  async _renderHTML() {
+    const m = game.messages.get(this.messageId), div = document.createElement("div");
+    div.className = "chat-message message"; div.innerHTML = m ? m.content : "<p>The card was deleted.</p>";
+    if (m) wireCard(m, div);
+    return div;
+  }
+  _replaceHTML(result, content) { content.replaceChildren(result); }
+}
+export function openCardWindow(messageId) {
+  const app = foundry.applications.instances.get(`tk-card-${messageId}`) ?? new CardWindow(messageId);
+  return app.render({ force: true });
+}
+Hooks.on("updateChatMessage", m => { foundry.applications.instances.get(`tk-card-${m.id}`)?.render(); });
+Hooks.on("deleteChatMessage", m => { foundry.applications.instances.get(`tk-card-${m.id}`)?.close(); });
+Hooks.on("createChatMessage", m => {
+  const st = m.flags?.[MOD];
+  if (game.user.isGM && m.isAuthor && ["council", "endeavour"].includes(st?.purpose) && S("cardWindows")) openCardWindow(m.id);
 });
 
+
+/* ---------- "Remove the helm" (Game Control manoeuvre card) ---------- */
+export async function removeHelmFromCard(message) {
+  const html = String(message.content ?? "");
+  if (!html.includes("tor2e-gc-chatreports") || !/Remove the helm|Retirer le casque/i.test(html)) return;
+  const img = html.match(/<img\s+src="([^"]+)"/)?.[1];
+  const heroes = game.actors.filter(a => a.type === "character");
+  const actor = heroes.find(a => a.img === img) ?? heroes.find(a => a.prototypeToken?.texture?.src === img)
+    ?? game.actors.get(message.speaker?.actor) ?? canvas.tokens?.controlled?.[0]?.actor;
+  if (!actor) return ChatMessage.create({ speaker: { alias: "Combat" }, whisper: gmIds(), content: "<p>Remove the helm: could not tell which hero — unequip the helm on the sheet.</p>" });
+  const helms = actor.items.filter(i => i.type === "armour" && i.system.group?.value === "head" && i.system.equipped?.value);
+  if (!helms.length) return ChatMessage.create({ speaker: { alias: "Combat" }, content: `<p>${esc(actor.name)} wears no helm.</p>` });
+  const load = helms.reduce((n, i) => n + (Number(i.system.load?.value) || 0), 0);
+  await actor.updateEmbeddedDocuments("Item", helms.map(i => ({ _id: i.id, "system.equipped.value": false })));
+  return ChatMessage.create({ speaker: { alias: "Combat" },
+    content: `<p>🪖 ${esc(actor.name)} takes off ${helms.map(i => esc(i.name)).join(", ")} — no longer equipped${load ? `, Load −${load}` : ""}. Re-equip it on the sheet after the fight.</p>` });
+}

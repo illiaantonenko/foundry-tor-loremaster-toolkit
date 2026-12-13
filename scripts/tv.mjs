@@ -30,8 +30,41 @@ Hooks.once("ready", () => {
   game.socket.on(SOCKET, d => { if (d?.type === "tvView") followView(d); });
   if (!isTv()) return;
   document.body.classList.add("tk-tv");
-  try { ui.sidebar?.changeTab?.("chat", "primary"); ui.sidebar?.expand?.(); } catch (e) { console.warn(MOD, e); }
+  buildTvLog();
 });
+
+/* ---------- TV chronicle: our own big, auto-scrolling chat panel (Foundry's sidebar is hidden on the TV) ---------- */
+const TV_MAX = 40;
+async function addToTvLog(message, animate = true) {
+  const box = document.getElementById("tk-tv-log-list"); if (!box || !message.visible) return;
+  if (message.whisper?.length && !message.whisper.includes(game.user.id)) return;
+  let el;
+  try { el = await message.renderHTML(); } catch (e) { console.warn(MOD, e); return; }
+  if (!el) return;
+  el.querySelectorAll(".message-delete, .message-metadata a, .th-row-buttons, button[data-th]").forEach(x => x.remove());
+  el.classList.add("tk-tv-msg"); if (animate) el.classList.add("tk-tv-new");
+  el.dataset.tkId = message.id;
+  box.append(el);
+  while (box.children.length > TV_MAX) box.firstElementChild.remove();
+  box.scrollTo({ top: box.scrollHeight, behavior: animate ? "smooth" : "auto" });
+}
+async function buildTvLog() {
+  if (document.getElementById("tk-tv-log")) return;
+  const panel = document.createElement("section");
+  panel.id = "tk-tv-log";
+  panel.innerHTML = `<header>${game.world.title}</header><div id="tk-tv-log-list"></div>`;
+  document.body.append(panel);
+  for (const m of game.messages.contents.slice(-TV_MAX)) await addToTvLog(m, false);
+}
+Hooks.on("createChatMessage", m => { if (isTv()) addToTvLog(m); });
+Hooks.on("updateChatMessage", async m => {
+  if (!isTv()) return;
+  const old = document.querySelector(`#tk-tv-log-list [data-tk-id="${m.id}"]`); if (!old) return addToTvLog(m);
+  const el = await m.renderHTML(); if (!el) return;
+  el.querySelectorAll(".message-delete, .th-row-buttons, button[data-th]").forEach(x => x.remove());
+  el.classList.add("tk-tv-msg"); el.dataset.tkId = m.id; old.replaceWith(el);
+});
+Hooks.on("deleteChatMessage", m => document.querySelector(`#tk-tv-log-list [data-tk-id="${m.id}"]`)?.remove());
 Hooks.on("updateUser", (user, changes) => {
   if (user.id === game.user.id && foundry.utils.hasProperty(changes, `flags.${MOD}`)) document.body.classList.toggle("tk-tv", isTv());
 });
@@ -48,7 +81,7 @@ export async function homeTable() {
       and can type physical dice. Log in with it on the TV; the Loremaster plays on the PC.</p>
       <div class="form-group"><label>TV account</label><select name="user"><option value="__new">➕ create "Table"</option>
         ${players.map(u => `<option value="${u.id}"${u === tv ? " selected" : ""}>${esc(u.name)}${isTv(u) ? " (TV now)" : ""}</option>`).join("")}</select></div>
-      <div class="form-group"><label>Give it every hero (owner)</label><input type="checkbox" name="own" checked></div>
+      <div class="form-group"><label>Give it every hero and the Company (owner)</label><input type="checkbox" name="own" checked></div>
       <div class="form-group"><label>TV layout (no toolbars, big chat)</label><input type="checkbox" name="layout" checked></div>
       <div class="form-group"><label>Trusted Player (may type physical dice)</label><input type="checkbox" name="trusted" checked></div>
       <p style="opacity:.75;font-size:.9em">Heroes: ${all.map(a => esc(a.name)).join(", ") || "none"}.</p>`,
@@ -63,6 +96,12 @@ export async function homeTable() {
   await user.setFlag(MOD, "tv", f.layout);
   if (f.own) for (const a of all) if (a.ownership[user.id] !== CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER)
     await a.update({ [`ownership.${user.id}`]: CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER });
+  // the Company too (Fellowship points, travel roles), and as the account's character (no "choose a character" prompt)
+  const company = community();
+  if (company) {
+    if (company.ownership[user.id] !== CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER) await company.update({ [`ownership.${user.id}`]: CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER });
+    if (!user.character) await user.update({ character: company.id });
+  }
   ui.notifications.info(`${user.name}: ${f.layout ? "TV layout" : "normal layout"}${f.own ? `, owns ${all.length} heroes` : ""}. Log in as ${user.name} on the TV.`);
   return user;
 }
